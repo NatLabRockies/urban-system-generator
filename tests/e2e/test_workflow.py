@@ -127,3 +127,88 @@ def test_every_output_cell_is_an_option_urbanopt_accepts(project, gnn_bundle, tm
 
     unknown = [c for c in final.columns if c not in allowed and c not in identifiers]
     assert not unknown, f"columns absent from options_lookup.tsv: {unknown}"
+
+
+
+def _cell_sources(report_path):
+    report = json.loads(report_path.read_text())
+    return {
+        (str(b["building"]), name): (a.get("source"), a.get("confidence"), a.get("band"))
+        for b in report["buildings"]
+        for name, a in b["confidence"]["attributes"].items()
+    }
+
+
+def _read(path):
+    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+
+
+def _complete_from_csv(runner, input_csv, out, bundle, project):
+    return runner.invoke(
+        cli,
+        ["complete", "-i", str(input_csv), "-o", str(out), "--model-dir", str(bundle), "-g", str(project),
+         "--postprocess"],
+        env=ENV,
+    )
+
+
+def test_complete_from_geojson2csv_matches_workflow(project, gnn_bundle, tmp_path):
+    """geojson2csv -> complete -g --postprocess gives the workflow's predictions, final values and labels.
+
+    The CSV holds only the mapped columns. complete adds the schema columns before filling what the inputs
+    determine, so the model sees the same known values as in a GeoJSON run and predicts the same.
+    """
+    from usg.bundle import Bundle
+
+    runner = CliRunner()
+    workflow_csv = tmp_path / "workflow" / "uo_buildstock_mapping.csv"
+    result = runner.invoke(cli, ["workflow", "-i", str(project), "-o", str(workflow_csv), "--model-dir", str(gnn_bundle)],
+                           env=ENV)
+    assert result.exit_code == 0, result.output
+
+    input_csv = tmp_path / "csv" / "buildings.csv"
+    input_csv.parent.mkdir()
+    assert runner.invoke(cli, ["geojson2csv", "-i", str(project), "-o", str(input_csv)], env=ENV).exit_code == 0
+    assert "Geometry Garage" not in _read(input_csv).columns  # a column the inputs can determine
+
+    complete_csv = tmp_path / "complete" / "uo_buildstock_mapping.csv"
+    result = _complete_from_csv(runner, input_csv, complete_csv, gnn_bundle, project)
+    assert result.exit_code == 0, result.output
+    assert "URBANopt-BuildStock compatible: Yes" in result.output
+
+    pd.testing.assert_frame_equal(_read(complete_csv), _read(workflow_csv), check_like=True)
+    model_columns = set(Bundle.open(gnn_bundle, verify="none").schema.names)
+    ours, theirs = (_cell_sources(path.parent / "confidence_report.json") for path in (complete_csv, workflow_csv))
+    assert {k: v for k, v in ours.items() if k[1] in model_columns} == {
+        k: v for k, v in theirs.items() if k[1] in model_columns
+    }
+    assert not list(complete_csv.parent.glob("*_inference_output.csv"))
+
+    manifest = json.loads((complete_csv.parent / "run_manifest.json").read_text())
+    assert manifest["command"] == "complete" and manifest["outputs"]["postprocessed"] is True
+    assert manifest["inputs"]["geojson"] == str(project)
+    assert manifest["postprocess"]["verdict"] in ("ok", "review")
+    assert manifest["location"]["values"]["State"] == "MD"
+
+
+def test_complete_labels_each_value_by_its_source(project, gnn_bundle, tmp_path):
+    """A value the user adds is user input, the project location is project context, and an input the model
+    passes through without scoring (here the climate zone, not a column of the tiny model) is user input."""
+    from usg.bundle import Bundle
+
+    runner = CliRunner()
+    input_csv = tmp_path / "buildings.csv"
+    assert runner.invoke(cli, ["geojson2csv", "-i", str(project), "-o", str(input_csv)], env=ENV).exit_code == 0
+    df = _read(input_csv)
+    vocab = Bundle.open(gnn_bundle, verify="none").schema.column("Heating Fuel").vocab
+    edited = str(df.loc[0, "Building"])
+    df.loc[0, "Heating Fuel"] = next(v for v in vocab if v != df.loc[0, "Heating Fuel"])
+    df.to_csv(input_csv, index=False)
+
+    out = tmp_path / "out" / "uo_buildstock_mapping.csv"
+    result = _complete_from_csv(runner, input_csv, out, gnn_bundle, project)
+    assert result.exit_code == 0, result.output
+    sources = {k: v[0] for k, v in _cell_sources(out.parent / "confidence_report.json").items()}
+    assert sources[(edited, "Heating Fuel")] == "user_provided"
+    assert {v for (b, c), v in sources.items() if c == "State"} == {"project_context"}
+    assert {v for (b, c), v in sources.items() if c == "ASHRAE IECC Climate Zone 2004"} == {"user_provided"}

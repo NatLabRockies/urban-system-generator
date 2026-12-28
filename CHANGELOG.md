@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.1.3
+
+### Fixed
+- **`usg complete` predicts what `usg workflow` predicts.** Before the model runs, the values a building's
+  inputs already determine are filled in (a single-family detached house has no multifamily floor level,
+  for example), because the models expect them as known. That step only filled columns present in the
+  input, and a CSV from `usg geojson2csv` holds just the mapped columns, so on such a CSV those values
+  were predicted instead, putting the model off-distribution and changing other predictions. On the
+  five homes of the combined example district, 29 values were missing and 3 predictions differed
+  (one building's vintage, another's heating type, a third's slab insulation). `complete` now adds every
+  schema column before that step, so the same buildings get the same predictions whichever route they
+  take, whatever columns the CSV has.
+- **Inputs the model passes through are labelled as inputs.** In the final confidence report, a column
+  carried from the input without being scored (`Vintage ACS` and `Geometry Floor Area Bin`, mapped from
+  `year_built` and `floor_area`) was labelled `model_inferred`. It is now `user_provided` unless the
+  model filled it.
+
+### Added
+- **`usg complete -g/--geojson FILE --postprocess`** completes a CSV made by `usg geojson2csv` (and edited
+  by you), then post-processes it for URBANopt-BuildStock in the same run, as `usg workflow` does. The
+  reports then label every value by its source (your inputs, the project location, the model, a
+  post-processing adjustment or default), and the confidence report describes the final values. Location
+  columns holding the GeoJSON's project location count as project context; one you changed counts as your
+  input. `--keep-intermediate` keeps the completed CSV from before post-processing. The same options apply
+  to `usg confidence`.
+
 ## 1.1.2
 
 ### Fixed

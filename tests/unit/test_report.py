@@ -117,3 +117,17 @@ def test_geojson_fields_match_the_geojson_mapper():
     source = inspect.getsource(GeoJSONProcessor.map_properties)
     for fact, field in GEOJSON_FIELDS.items():
         assert f'"{fact}"' in source and f'props.get("{field}")' in source, fact
+
+
+def test_reconcile_labels_unscored_inputs_by_the_imputed_mask():
+    from usg.report import reconcile_with_final
+
+    records = [{"building": "1", "confidence": {"attributes": {}, "known_inputs": [], "context_inputs": []}}]
+    final = pd.DataFrame({"Building": ["1"], "Vintage ACS": ["1980-99"], "Windows": ["Double"]})
+    columns = ["Building", "Vintage ACS", "Windows"]
+    [rec] = reconcile_with_final(records, final, "Building", columns, imputed={"1": {"Windows"}})
+    attrs = rec["confidence"]["attributes"]
+    assert attrs["Vintage ACS"]["source"] == "user_provided"  # passed through from the input
+    assert attrs["Windows"]["source"] == "model_inferred"  # filled by the model, not scored
+    [rec] = reconcile_with_final(records, final, "Building", columns)
+    assert rec["confidence"]["attributes"]["Vintage ACS"]["source"] == "model_inferred"  # unchanged without the mask

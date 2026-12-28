@@ -177,6 +177,12 @@ def complete_dataframe(
             imputer = spec
         schema = imputer.schema
         sub = df.iloc[positions].reset_index(drop=True)
+        # Every schema column must be present before the derivation below, which fills only the columns a frame
+        # has: a CSV of partial knowledge lacks most of them, and without them the values its inputs determine
+        # would be predicted instead (and the other predictions would differ from a GeoJSON run).
+        missing = [name for name in schema.names if name not in sub.columns]
+        if missing:
+            sub = pd.concat([sub, pd.DataFrame(None, index=sub.index, columns=missing, dtype=object)], axis=1)
         # Fill what the user's own inputs already determine, before the model is asked: the models treat a
         # dependent as known whenever its determinant is, so predicting these puts them off-distribution.
         sub, conflicts = derive_known(sub)
@@ -379,11 +385,22 @@ def run_complete(
     embedded_dir=None,
     log: Log = _quiet,
     location: LocationOverrides | None = None,
+    geojson: str | Path | None = None,
+    postprocess: bool = False,
+    generate_reports: bool = True,
+    keep_intermediate: bool = False,
+    verbose: bool = False,
 ) -> RunResult:
     """Complete a building CSV (per-state models for mixed-state files) and write reports + run manifest.
 
     ``location`` values apply to every row, and rows are located from ``latitude``/``longitude`` columns when the CSV
     has no State values (:func:`usg.location.fill_location_columns`); input cells are never overwritten.
+
+    ``geojson`` is the URBANopt GeoJSON the CSV was made from (``usg geojson2csv``). Location columns holding its
+    project location are labelled project context rather than user input, and post-processing takes its location
+    defaults from it. With ``postprocess`` the completed table is post-processed for URBANopt-BuildStock in the same
+    run, as :func:`run_workflow` does, so the reports tell predicted values from inputs and the confidence report
+    describes the final values.
     """
     output_csv = Path(output_csv)
     df = read_input_csv(input_csv)
@@ -395,39 +412,103 @@ def run_complete(
     for line in location_fill.describe():
         log(line)
     # --- end location --------------------------------------------------------------------------------------------
+    context = None
+    if geojson is not None:
+        context = read_project_context(geojson, overrides=location)
+        log(context.summary())
+        for w in context.warnings:
+            log(f"Warning: {w}")
     resolved = resolve_for_dataframe(df, request, registry, cache, embedded_dir=embedded_dir)
-    for r in {id(v): v for v in (resolved.values() if isinstance(resolved, dict) else [resolved])}.values():
+    unique_models = list({id(v): v for v in (resolved.values() if isinstance(resolved, dict) else [resolved])}.values())
+    for r in unique_models:
         log(f"Model: {r.model_id} — {r.reason}")
+    # as in run_workflow: only the model's own location inputs count as project context
+    schema_names = {name for r in unique_models for name in Bundle.open(r.bundle_path, verify="none").schema.names}
+    context_columns = [c for c in _context_columns(df, context) if c in schema_names]
     completion = complete_dataframe(
         df, resolved, id_col=id_col, n_samples=n_samples, seed=seed, batch_size=batch_size, unknown=unknown,
-        decode=decode, confidence=confidence, device=device, threads=threads, log=log,
+        decode=decode, confidence=confidence, context_columns=context_columns, device=device, threads=threads,
+        log=log,
     )
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-    completion.data.to_csv(output_csv, index=False)
-    result = RunResult(output_csv, completion, resolved,
-                       warnings=list(dict.fromkeys([*location_fill.warnings, *completion.warnings])))
+    out_dir = output_csv.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    inference_csv = out_dir / f"{output_csv.stem}_inference_output.csv" if postprocess else output_csv
+    completion.data.to_csv(inference_csv, index=False)
+    context_warnings = list(context.warnings) if context is not None else []
+    result = RunResult(output_csv, completion, resolved, context,
+                       warnings=list(dict.fromkeys([*location_fill.warnings, *context_warnings, *completion.warnings])))
     result.issues_csv = write_issues_csv(
         completion.issues, completion.data, output_csv.with_name(f"{output_csv.stem}_input_issues.csv"), id_col
     )
+    if postprocess:
+        from usg.postprocessor import USGPostProcessor
+
+        log("Post-processing for URBANopt-BuildStock...")
+        derivations = Bundle.open(completion.models[0]["bundle_path"], verify="none").derivations()
+        processor = USGPostProcessor(verbose=verbose, derivations=derivations)
+        processor.process(
+            inference_csv, output_csv, generate_reports=generate_reports, reports_dir=report_dir or out_dir,
+            context=context, imputed=completion.imputed, context_columns=context_columns,
+            report_formats=tuple(report_format),
+        )
+        result.postprocess_summary = processor.last_report.summary
+        result.postprocess_reports = processor.last_report_paths
     if confidence is not None:
+        records = completion.records
+        if postprocess:
+            from usg.postprocessor import read_csv_strings
+            from usg.report import reconcile_with_final
+
+            records = reconcile_with_final(
+                records, read_csv_strings(output_csv), id_col=id_col, inference_columns=completion.inference_columns,
+                imputed=_imputed_by_id(completion, id_col),
+            )
         _write_confidence_reports(
-            completion.records, completion, report_dir or output_csv.parent, report_format,
-            _report_meta(completion, input_csv=str(input_csv), output_csv=str(output_csv), method=confidence.method,
-                         stage="inference"),
+            records, completion, report_dir or out_dir, report_format,
+            _report_meta(completion, input_csv=str(input_csv), geojson=str(geojson) if geojson else None,
+                         output_csv=str(output_csv), location=context.summary() if context is not None else None,
+                         method=confidence.method, stage="final (postprocessed)" if postprocess else "inference"),
             result,
         )
     manifest = run_manifest(
         command="complete",
-        inputs={"csv": str(input_csv)},
+        inputs={"csv": str(input_csv), **({"geojson": str(geojson)} if geojson else {})},
         outputs={"csv": str(output_csv), "input_issues": str(result.issues_csv) if result.issues_csv else None,
-                 "reports": result.reports},
-        completion=completion, seed=seed, batch_size=batch_size, decode=decode, confidence=confidence,
-        warnings=result.warnings, location=location_fill.to_json(),
+                 "reports": result.reports, "postprocessed": postprocess},
+        completion=completion, seed=seed, batch_size=batch_size, decode=decode, context=context,
+        confidence=confidence, warnings=result.warnings,
+        location=context.location_json() if context is not None else location_fill.to_json(),
         confidence_summary=_compact_summary(result.confidence_summary),
     )
-    result.manifest_path = output_csv.parent / RUN_MANIFEST
+    if result.postprocess_summary is not None:
+        keys = ("headline", "verdict", "cells", "n_changed", "changes_by_step", "n_filled_empty", "remaining_violations")
+        manifest["postprocess"] = {k: result.postprocess_summary[k] for k in keys}
+        manifest["outputs"]["postprocess_reports"] = result.postprocess_reports
+    result.manifest_path = out_dir / RUN_MANIFEST
     write_json(result.manifest_path, manifest)
+    if postprocess and not keep_intermediate:
+        inference_csv.unlink(missing_ok=True)
     return result
+
+
+def _imputed_by_id(completion: Completion, id_col: str) -> dict[str, set[str]]:
+    """Building id -> the columns the model filled, for labelling the final file's values by source."""
+    ids = completion.data[id_col].astype(str).to_numpy()
+    return {i: set(completion.imputed.columns[row]) for i, row in zip(ids, completion.imputed.to_numpy(dtype=bool))}
+
+
+def _context_columns(df: pd.DataFrame, context: ProjectContext | None) -> list[str]:
+    """Location columns whose every value is the project's own location: project context, not user input.
+
+    A column the user changed in the CSV (any value differing from the project's) stays an input.
+    """
+    if context is None:
+        return []
+    columns = []
+    for column, value in context.conditioning_values().items():
+        if column in df.columns and len(df) and df[column].notna().all() and (df[column].astype(str) == str(value)).all():
+            columns.append(column)
+    return columns
 
 
 def run_workflow(
@@ -517,7 +598,8 @@ def run_workflow(
         records = completion.records
         if not skip_postprocess:
             records = reconcile_with_final(
-                records, read_csv_strings(output_csv), id_col=ID_COLUMN, inference_columns=completion.inference_columns
+                records, read_csv_strings(output_csv), id_col=ID_COLUMN, inference_columns=completion.inference_columns,
+                imputed=_imputed_by_id(completion, ID_COLUMN),
             )
         _write_confidence_reports(
             records, completion, out_dir, report_format,

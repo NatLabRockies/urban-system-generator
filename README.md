@@ -68,6 +68,10 @@ usg workflow -i buildings.json -o uo_buildstock_mapping.csv --model tabddpm --sa
 # Complete a CSV of partially known buildings
 usg complete -i incomplete.csv -o completed.csv
 
+# GeoJSON -> CSV you can edit -> completed, URBANopt-ready CSV (the same result as usg workflow)
+usg geojson2csv -i buildings.json -o buildings.csv
+usg complete -i buildings.csv -o uo_buildstock_mapping.csv -g buildings.json --postprocess
+
 # One building, with confidence and the most likely alternatives
 usg predict-single -a "Geometry Building Type RECS" "Single-Family Detached" -a Vintage 1990s -a State CO
 

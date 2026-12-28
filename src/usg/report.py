@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import html
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -70,12 +70,17 @@ def reconcile_with_final(
     final_df: pd.DataFrame,
     id_col: str,
     inference_columns: list[str],
+    imputed: Mapping[str, Iterable[str]] | None = None,
 ) -> list[dict]:
     """Re-key inference-stage records onto the final file; every final column gets a source label.
 
     ``model_inferred[_adjusted]`` cells keep their ML confidence (adjusted = a schema or consistency rule changed the
     model's value), ``user_provided`` / ``project_context`` cells are inputs, anything else is a
     ``postprocess_default``. The reported value is always the final value.
+
+    ``imputed`` maps each building id to the columns the model filled. With it, an inference column that was never
+    scored (an input passed through, such as ``Vintage ACS`` from ``year_built``) is labelled by what it is: a
+    model value only where the model filled it, otherwise an input.
     """
     inference_cols = set(inference_columns)
     by_id = {str(r["building"]): r for r in records}
@@ -84,6 +89,7 @@ def reconcile_with_final(
     reconciled: list[dict] = []
     for _, row in final_df.iterrows():
         src = by_id.get(str(row[id_col]))
+        filled = set(imputed.get(str(row[id_col]), ())) if imputed is not None else None
         conf = src["confidence"] if src else {}
         known = set(conf.get("known_inputs", []))
         context = set(conf.get("context_inputs", []))
@@ -106,6 +112,9 @@ def reconcile_with_final(
                     d["model_value"] = model_val
                     d["adjusted_by_postprocessor"] = True
                 new_attrs[col] = d
+            elif col in inference_cols and filled is not None and col not in filled:
+                # an input the model passed through without scoring it
+                new_attrs[col] = {"value": final_val, "source": "user_provided", "confidence": None, "band": "provided"}
             elif col in inference_cols:
                 # survived from inference but was never scored (e.g. an excluded target)
                 new_attrs[col] = {"value": final_val, "source": "model_inferred", "confidence": None, "band": "unknown"}

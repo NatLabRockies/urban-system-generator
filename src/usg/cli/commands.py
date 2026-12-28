@@ -227,7 +227,8 @@ def _confidence_options(enabled, method, passes, drop_prob, seed, sensitivity=No
     )
 
 
-def _run_complete(model, input_csv, output_csv, id_col, confidence, report_dir, report_format, verbose, location=None):
+def _run_complete(model, input_csv, output_csv, id_col, confidence, report_dir, report_format, verbose, location=None,
+                  geojson_file=None, postprocess=False, keep_intermediate=False):
     from usg.cli._common import LocationArgs
     from usg.pipeline import run_complete
 
@@ -238,9 +239,12 @@ def _run_complete(model, input_csv, output_csv, id_col, confidence, report_dir, 
         decode=model.decode,
         unknown=model.unknown_labels, device=model.device, threads=model.threads, log=click.echo,
         location=(location or LocationArgs()).overrides(model.state),
+        geojson=geojson_file, postprocess=postprocess, keep_intermediate=keep_intermediate, verbose=verbose,
     )
     _echo_run(result, verbose)
     ok(f"Successfully processed {len(result.completion.data)} buildings. Output saved to {output_csv}")
+    if postprocess:
+        click.echo("  URBANopt-BuildStock compatible: Yes")
     if verbose:
         click.echo(f"  Total attributes: {len(result.completion.data.columns) - 1}")
 
@@ -261,6 +265,16 @@ _COMPLETE_OPTIONS = [
                  help="Evidence-masking ensemble passes."),
     click.option("--drop-prob", type=click.FloatRange(0.0, 1.0), default=0.35, show_default=True,
                  help="Probability of hiding each known input per ensemble pass."),
+    click.option("-g", "--geojson", "geojson_file", type=click.Path(exists=True, dir_okay=False), default=None,
+                 help="URBANopt GeoJSON the CSV was made from (usg geojson2csv): location columns holding its "
+                      "project location are reported as project context, and post-processing takes its "
+                      "location defaults from it."),
+    click.option("--postprocess", is_flag=True,
+                 help="Also post-process the completed CSV for URBANopt-BuildStock in the same run, as usg "
+                      "workflow does: the reports then tell predicted values from inputs, and the confidence "
+                      "report describes the final values."),
+    click.option("--keep-intermediate", is_flag=True,
+                 help="With --postprocess, keep the completed CSV from before post-processing."),
     click.option("-v", "--verbose", is_flag=True, help="Verbose output."),
 ]  # fmt: skip
 
@@ -279,14 +293,19 @@ def _complete_options(fn):
 @model_options
 @handle_errors
 def complete(model, location, input_csv, output_csv, id_col, report_dir, report_format, confidence_method, n_passes,
-             drop_prob, verbose, confidence_report):
+             drop_prob, geojson_file, postprocess, keep_intermediate, verbose, confidence_report):
     """Fill missing cells of a building CSV. With --state auto, a multi-state `State` column uses per-state models.
 
     Location options apply to every row; rows are also located from latitude/longitude columns when the CSV has no
     State values. Location values already in the CSV are never overwritten.
+
+    \b
+    For URBANopt, from a CSV made by usg geojson2csv (and edited by you):
+        usg complete -i buildings.csv -o uo_buildstock_mapping.csv -g buildings.json --postprocess
     """
     confidence = _confidence_options(confidence_report, confidence_method, n_passes, drop_prob, model.seed)
-    _run_complete(model, input_csv, output_csv, id_col, confidence, report_dir, report_format, verbose, location)
+    _run_complete(model, input_csv, output_csv, id_col, confidence, report_dir, report_format, verbose, location,
+                  geojson_file, postprocess, keep_intermediate)
 
 
 @click.command(short_help="Complete a CSV and write per-building confidence reports.")
@@ -301,12 +320,14 @@ def complete(model, location, input_csv, output_csv, id_col, report_dir, report_
 @model_options
 @handle_errors
 def confidence(model, location, input_csv, output_csv, id_col, report_dir, report_format, confidence_method, n_passes,
-               drop_prob, verbose, sensitivity, calibration, exclude_targets):
+               drop_prob, geojson_file, postprocess, keep_intermediate, verbose, sensitivity, calibration,
+               exclude_targets):
     """Complete missing attributes AND report how much to trust each filled value given the inputs provided."""
     options = _confidence_options(
         True, confidence_method, n_passes, drop_prob, model.seed, sensitivity, calibration, exclude_targets
     )
-    _run_complete(model, input_csv, output_csv, id_col, options, report_dir, report_format, verbose, location)
+    _run_complete(model, input_csv, output_csv, id_col, options, report_dir, report_format, verbose, location,
+                  geojson_file, postprocess, keep_intermediate)
 
 
 @click.command(short_help="Post-process a completed CSV for URBANopt-BuildStock.")

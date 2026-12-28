@@ -103,7 +103,8 @@ Location options fill the building's location columns without overwriting attrib
 ```bash
 usg complete -i incomplete.csv -o completed.csv [--id-col Building] [--no-confidence-report]
               [--confidence-method native|ensemble|both] [--passes 24] [--drop-prob 0.35]
-              [--report-dir DIR] [--report-format json,html] [model options] [-v]
+              [--report-dir DIR] [--report-format json,html] [-g buildings.json] [--postprocess]
+              [--keep-intermediate] [model options] [-v]
 ```
 
 Writes `Building` + every schema imputable column + required conditioning inputs present in the CSV (e.g. `State`) +
@@ -124,6 +125,27 @@ Also writes:
   `--no-confidence-report`; see [confidence_reports.md](confidence_reports.md)
 * `<output stem>_input_issues.csv` when values were not valid options or columns were not recognized
 * `run_manifest.json` next to the output (models with checksums, seed, samples, package and torch versions, warnings)
+
+Columns the input lacks are treated as unknown, and the values the known inputs determine are filled before the model
+runs, so a CSV with only some columns gets the same predictions as a GeoJSON run.
+
+### Completing a GeoJSON project's CSV for URBANopt
+
+To review or add characteristics before completing them, write the CSV with `usg geojson2csv`, edit it, then complete
+and post-process it in one run:
+
+```bash
+usg geojson2csv -i buildings.json -o buildings.csv
+usg complete -i buildings.csv -o uo_buildstock_mapping.csv -g buildings.json --postprocess
+```
+
+* `-g/--geojson` names the project the CSV came from. Location columns that hold its project location are reported as
+  project context (a column you changed counts as your input), and post-processing takes its location defaults from
+  it, as `usg process -g` does.
+* `--postprocess` post-processes the completed CSV for URBANopt-BuildStock in the same run, as `usg workflow` does.
+  The output is the URBANopt-ready CSV, the post-processing report counts predicted values apart from your inputs,
+  and the confidence report describes the final values, each labelled by its source. `--keep-intermediate` keeps the
+  completed CSV from before post-processing (`<output stem>_inference_output.csv`).
 
 ## `usg confidence`
 

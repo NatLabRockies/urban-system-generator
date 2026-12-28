@@ -84,3 +84,26 @@ def test_run_complete_partitions_by_state(bundle_factory, helpers, tmp_path):
     assert any("DC" in w for w in manifest["warnings"])
     done = pd.read_csv(result.output_csv, dtype=str, keep_default_na=False, na_values=[""])
     assert done["State"].tolist() == df["State"].tolist() and done["Heating Fuel"].notna().all()
+
+
+def test_context_columns_are_location_columns_holding_the_project_value():
+    from usg.geojson import ProjectContext
+    from usg.pipeline import _context_columns
+
+    context = ProjectContext(state="MD")
+    df = pd.DataFrame({"Building": ["1", "2"], "State": ["MD", "MD"]}, dtype=object)
+    assert _context_columns(df, context) == ["State"]
+    df.loc[1, "State"] = "VA"  # changed by the user: an input, not project context
+    assert _context_columns(df, context) == []
+    assert _context_columns(df, None) == []
+
+
+def test_complete_dataframe_fills_determined_values_in_a_sparse_frame(gnn_imputer):
+    """The values the inputs determine are filled even when their columns are absent from the input."""
+    full = tiny_dataframe(20, seed=3)
+    full.insert(0, "Building", [str(i) for i in range(len(full))])
+    sparse = full[["Building", "State", "Geometry Building Type RECS", "Vintage"]].copy()
+    padded = sparse.reindex(columns=full.columns).astype(object).where(lambda x: x.notna(), None)
+    a = complete_dataframe(sparse, gnn_imputer, seed=0, decode="argmax").data
+    b = complete_dataframe(padded, gnn_imputer, seed=0, decode="argmax").data
+    pd.testing.assert_frame_equal(a[sorted(a.columns)], b[sorted(b.columns)])
